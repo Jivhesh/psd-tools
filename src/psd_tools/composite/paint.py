@@ -283,7 +283,7 @@ def gradient_table_bytes(color_mode: ColorMode, desc: Any) -> int:
         stops = gradient.get(Key.Colors, [])
         if len(stops) > _SMOOTH_MAX_STOPS:
             return 0  # Before the locations are copied out.
-        X, _ = _collect_stops(stops, lambda stop: None)
+        X, _, _ = _collect_stops(stops, lambda stop: None)
     except (AttributeError, KeyError, TypeError, ValueError):
         return 0  # Unreadable; drawing it is what reports that.
     if not _splines(X):
@@ -1052,9 +1052,8 @@ _SMOOTH_RAMP: _Ramp = ("smooth", 0.0)
 def _gradient_ramp(color_mode: ColorMode, desc: Descriptor) -> _Ramp:
     """The color space a gradient mixes its stops in, and how far its ramp bends.
 
-    The bend leans each segment's position from linear toward smoothstep by
-    half the smoothness; Smooth ignores the smoothness. A descriptor that names no
-    method was written before Photoshop did, when every gradient was Classic. A
+    The bend is half the smoothness; Smooth ignores the smoothness. A descriptor that
+    names no method was written before Photoshop did, when every gradient was Classic. A
     method that is not modelled mixes sRGB values linearly. Only RGB is modelled.
     """
     # A fill and a stroke name the method under the long key and an effect overlay
@@ -1207,34 +1206,73 @@ _T = TypeVar("_T")
 
 def _collect_stops(
     stops: Sequence[Any], value_fn: Callable[[Any], _T]
-) -> tuple[list[float], list[_T]]:
-    """Collect gradient stop (location, value) pairs.
+) -> tuple[list[float], list[_T], list[float]]:
+    """Collect the locations, values and midpoints of a gradient's stops.
 
     Two stops at one location are a hard edge, so both are kept.
     """
     X: list[float] = []
     Y: list[_T] = []
+    midpoints: list[float] = []
     for stop in stops:
         X.append(float(stop.get(Key.Location)) / 4096.0)
         Y.append(value_fn(stop))
+        midpoints.append(_midpoint(stop))
     if not X:
         raise _UnreadableDescriptor("Gradient has no stops.")
     if len(X) == 1:
         X = [0.0, 1.0]
         Y = [Y[0], Y[0]]
-    return X, Y
+        midpoints = [0.5, 0.5]
+    return X, Y, midpoints
+
+
+def _midpoint(stop: Any) -> float:
+    """How far along the segment that ends at *stop* the ramp is halfway."""
+    try:
+        midpoint = float(stop.get(Key.Midpoint, 50)) / 100.0
+    except (TypeError, ValueError):
+        return 0.5
+    # Kept off the stops, where the ramp would have no room left for one half.
+    return min(max(midpoint, 0.01), 0.99) if math.isfinite(midpoint) else 0.5
+
+
+def _halfway_at(u: np.ndarray, middle: np.ndarray) -> np.ndarray:
+    """Stretch positions along a segment evenly so that *middle* lands on 0.5."""
+    return np.where(u < middle, u / middle, 1.0 + (u - middle) / (1.0 - middle)) / 2.0
 
 
 def _bent_interpolation(
-    X: list[float], Y: list[np.ndarray] | list[float], ramp: _Ramp
+    X: list[float],
+    Y: list[np.ndarray] | list[float],
+    midpoints: list[float],
+    ramp: _Ramp,
 ) -> Callable[[np.ndarray], np.ndarray]:
-    """Interpolate between stops in the ramp's space, each segment bent toward smoothstep."""
+    """Interpolate between stops in the ramp's space, bent toward a spline through them.
+
+    The spline's slope at a stop is half the difference between the stop's neighbors,
+    however far away they are.
+    """
     space, bend = ramp
     into, out_of = _SPACE_CONVERSIONS[space]
     # Stable, so stops at one location keep their order across the edge.
     order = np.argsort(X, kind="stable")
     xs = np.asarray(X, dtype=np.float64)[order]
     ys = into(np.asarray(Y, dtype=np.float64)[order])
+    middles = np.asarray(midpoints, dtype=np.float64)[order][1:]
+
+    # Each segment is a cubic, here from its constant term up. The first and the last
+    # stop stand in for the neighbor they lack.
+    padded = np.concatenate([ys[:1], ys, ys[-1:]])
+    across = padded[2:] - padded[:-2]
+    before, after, rise = across[:-1], across[1:], ys[1:] - ys[:-1]
+    cubics = [
+        ys[:-1],
+        rise + bend * (before - 2.0 * rise),
+        bend * (6.0 * rise - 2.0 * before - after),
+        bend * (before + after - 4.0 * rise),
+    ]
+    lowest, highest = np.minimum(ys[:-1], ys[1:]), np.maximum(ys[:-1], ys[1:])
 
     def interpolate(z: np.ndarray) -> np.ndarray:
         z = np.asarray(z, dtype=np.float64)
@@ -1243,10 +1281,14 @@ def _bent_interpolation(
         u = np.clip((z - xs[index]) / np.where(span > 0, span, 1.0), 0.0, 1.0)
         # Only the last segment can be empty: past a hard edge at the end.
         u = np.where(span > 0, u, z >= xs[index])
-        u = (1.0 - bend) * u + bend * u * u * (3.0 - 2.0 * u)
+        u = _halfway_at(u, middles[index])
         if ys.ndim > 1:
             u = u[..., None]
-        mixed = ys[index] + u * (ys[index + 1] - ys[index])
+        mixed = cubics[3][index]
+        for coefficients in cubics[2::-1]:
+            mixed = mixed * u + coefficients[index]
+        # The ramp stays at a stop's value where the spline would go past it.
+        mixed = np.clip(mixed, lowest[index], highest[index])
         return np.clip(out_of(mixed), 0.0, 1.0)
 
     return interpolate
@@ -1255,7 +1297,7 @@ def _bent_interpolation(
 def _make_linear_gradient_color(
     color_mode: ColorMode, grad: Descriptor, ramp: _Ramp = _LINEAR_SRGB_RAMP
 ) -> tuple[Any | None, Any | None]:
-    Xc, Yc = _collect_stops(
+    Xc, Yc, midpoints = _collect_stops(
         grad.get(Key.Colors, []),
         lambda stop: np.array(_get_color(color_mode, stop), dtype=np.float32),
     )
@@ -1263,18 +1305,19 @@ def _make_linear_gradient_color(
         G = _smooth_interpolation(Xc, Yc)
     else:
         linear = _LINEAR_SRGB_RAMP if ramp == _SMOOTH_RAMP else ramp
-        G = _bent_interpolation(Xc, Yc, linear)
+        G = _bent_interpolation(Xc, Yc, midpoints, linear)
     if Key.Transparency not in grad:
         return G, None
 
-    Xt, Yt = _collect_stops(
+    Xt, Yt, midpoints = _collect_stops(
         grad.get(Key.Transparency),
         lambda stop: float(stop.get(Key.Opacity)) / 100.0,
     )
     # Classic eases opacity like the color. The curves of the other methods are not
     # modelled, so their opacity mixes linearly.
     space, _ = ramp
-    Ga = _bent_interpolation(Xt, Yt, ramp if space == "srgb" else _LINEAR_SRGB_RAMP)
+    linear = ramp if space == "srgb" else _LINEAR_SRGB_RAMP
+    Ga = _bent_interpolation(Xt, Yt, midpoints, linear)
     return G, Ga
 
 

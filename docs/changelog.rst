@@ -4,6 +4,9 @@ Changelog
 1.29.0 (unreleased)
 -------------------
 
+- [fix] RGB gradients with three or more stops now follow Photoshop's curve across their
+  stops, and moved midpoints are no longer ignored, except by the Smooth method, so such
+  gradients render differently. (#1388)
 - [fix] Opening a file that declares 57 channels, or a height or width of 300,001, now
   raises ``ValueError``. **Backward incompatible:** these are one past the specification's
   limits and used to be accepted. (#1386, #1389)

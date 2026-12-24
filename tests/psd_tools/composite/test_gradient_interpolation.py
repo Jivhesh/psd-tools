@@ -9,7 +9,7 @@ from psd_tools import PSDImage
 from psd_tools.composite import paint
 from psd_tools.composite.effects import stroke_bbox
 from psd_tools.constants import ColorMode
-from psd_tools.psd.descriptor import Descriptor, Double, Enumerated, Integer
+from psd_tools.psd.descriptor import Descriptor, Double, Enumerated, Integer, String
 from psd_tools.terminology import Enum, Key, Klass, Type
 
 from ..utils import full_name
@@ -370,6 +370,124 @@ def test_an_opacity_ramp_matches_photoshop(
     reference = np.asarray(preview.convert("RGB"), float)
     drawn = np.asarray(psd.composite(force=True, apply_icc=False).convert("RGB"), float)
     assert np.abs(drawn[region] - reference[region]).max() <= MAX_ERROR
+
+
+WHITE = (255.0, 255.0, 255.0)
+# Photoshop's values, by how far along the ramp they are. The Linear ones are read off
+# the preview of ag-psd's test/read/gradient-overlay/src.psd, a ramp of 4960 pixels.
+RAMPS_ACROSS_SEVERAL_STOPS = [
+    pytest.param(
+        b"Gcls",
+        [(0, WHITE), (1024, (25.5, 25.5, 25.5)), (4096, WHITE)],
+        {
+            32 / 256: (126, 126, 126),
+            64 / 256: (26, 26, 26),
+            128 / 256: (77, 77, 77),
+            192 / 256: (178, 178, 178),
+        },
+        id="classic",
+    ),
+    pytest.param(
+        b"Lnr ",
+        [
+            (0, (53.28, 209.0, 155.39)),
+            (1135, (196.0, 245.0, 224.0)),
+            (1943, (244.0, 255.0, 246.0)),
+            (2640, WHITE),
+        ],
+        {
+            758 / 4960: (149, 229, 196),
+            1100 / 4960: (179, 239, 214),
+            1570 / 4960: (209, 249, 231),
+            1646 / 4960: (214, 250, 233),
+            2642 / 4960: (251, 255, 250),
+        },
+        id="linear",
+    ),
+]
+
+
+@pytest.mark.parametrize(("method", "stops", "drawn"), RAMPS_ACROSS_SEVERAL_STOPS)
+def test_a_ramp_across_several_stops_matches_photoshop(
+    method: bytes,
+    stops: list[tuple[int, tuple[float, float, float]]],
+    drawn: dict[float, tuple[int, int, int]],
+) -> None:
+    desc = _desc(method)
+    desc[Key.Gradient][Type.GradientForm] = Enumerated(enum=Enum.CustomStops)
+    desc[Key.Gradient][Key.Colors] = [_color_stop(*stop) for stop in stops]
+    ramp = paint._gradient_ramp(ColorMode.RGB, desc)
+    color, _ = paint._make_gradient_color(ColorMode.RGB, desc[Key.Gradient], ramp)
+    assert color is not None
+    np.testing.assert_allclose(
+        255 * color(np.array(list(drawn))), list(drawn.values()), atol=MAX_ERROR
+    )
+
+
+def test_a_ramp_with_moved_midpoints_matches_photoshop() -> None:
+    """The text's stroke has six colors and six opacities, unevenly spaced."""
+    psd = PSDImage.open(full_name("effect-stroke-gradient.psd"))
+    preview = psd.topil(apply_icc=False)
+    assert preview is not None
+    reference = np.asarray(preview.convert("RGB"), float)
+    text = next(layer for layer in psd if layer.name == "Text")
+    desc = next(e.low_level for e in text.effects if e.name == "Stroke")
+    ramp = paint._gradient_ramp(ColorMode.RGB, desc)
+    color, alpha = paint._make_gradient_color(ColorMode.RGB, desc[Key.Gradient], ramp)
+    assert color is not None and alpha is not None
+
+    # Photoshop runs the ramp up the 40 rows above row 49. The page is white.
+    rows = np.arange(10, 49)
+    along = (49 - rows) / 40
+    opacity = alpha(along)[:, None]
+    expected = 255 * (opacity * color(along) + 1 - opacity)
+    for row, value in zip(rows, expected, strict=True):
+        painted = np.abs(reference[row] - value).max(axis=1) <= MAX_ERROR
+        # An antialiased pixel can have the color by chance, but not several.
+        assert painted.sum() >= 4, f"row {row}"
+
+
+def test_a_fill_with_a_moved_midpoint_matches_photoshop() -> None:
+    pytest.importorskip("scipy")
+    pytest.importorskip("aggdraw")
+    psd = PSDImage.open(full_name("adjustments/adjustment_clipping.psd"))
+    preview = psd.topil(apply_icc=False)
+    assert preview is not None
+    reference = np.asarray(preview.convert("RGB"), float)
+    drawn = np.asarray(psd.composite(force=True, apply_icc=False).convert("RGB"), float)
+    # Above the inner fill. The curves over the outer one add rounding of their own.
+    assert np.abs(drawn[:50] - reference[:50]).max() <= 3
+
+
+def _to_white(midpoint: Integer | Double | String | None) -> Descriptor:
+    grad = Descriptor(classID=b"Grdn")
+    grad[Key.Colors] = [_color_stop(0, (0.0, 0.0, 0.0)), _color_stop(4096, WHITE)]
+    if midpoint is None:
+        del grad[Key.Colors][1][Key.Midpoint]
+    else:
+        grad[Key.Colors][1][Key.Midpoint] = midpoint
+    return grad
+
+
+@pytest.mark.parametrize("midpoint", [None, Double(float("nan")), String("middle")])
+def test_a_midpoint_that_cannot_be_read_is_in_the_middle(
+    midpoint: Double | String | None,
+) -> None:
+    color, _ = paint._make_linear_gradient_color(ColorMode.RGB, _to_white(midpoint))
+    assert color is not None
+    z = np.array([0.0, 0.25, 0.5, 1.0])
+    np.testing.assert_allclose(color(z)[:, 0], z, atol=1e-6)
+
+
+@pytest.mark.parametrize("midpoint", [0, 100])
+def test_a_midpoint_on_a_stop_leaves_the_ramp_whole(midpoint: int) -> None:
+    grad = _to_white(Integer(midpoint))
+    color, _ = paint._make_linear_gradient_color(ColorMode.RGB, grad)
+    assert color is not None
+    with np.errstate(all="raise"):
+        drawn = color(np.linspace(0.0, 1.0, 101))[:, 0]
+    assert drawn[0] == 0 and drawn[-1] == 1
+    assert (np.diff(drawn) > 0).all()
 
 
 def test_a_hard_edge_at_the_end_holds_the_last_stop_past_it() -> None:
