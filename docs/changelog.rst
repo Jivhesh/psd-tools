@@ -13,6 +13,9 @@ Fixed
 - Rendering: RGB gradients with three or more stops follow Photoshop's curve
   across their stops, and moved midpoints count, except with the Smooth
   method. (#1388)
+- Rendering: Partly transparent gradients that use the Perceptual, Linear or
+  Smooth method have Photoshop's opacity in RGB and Grayscale documents.
+  (#1387)
 
 1.29.0 (2026-12-25)
 -------------------

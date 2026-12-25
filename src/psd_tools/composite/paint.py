@@ -273,19 +273,25 @@ def check_fill_box(psd: Any, viewport: tuple[int, int, int, int]) -> None:
 
 
 def gradient_table_bytes(color_mode: ColorMode, desc: Any) -> int:
-    """What the lookup table of *desc*'s ramp takes, whatever it is drawn on."""
+    """What the lookup tables of *desc*'s ramp take, whatever it is drawn on."""
     try:
         if _gradient_ramp(color_mode, desc) != _SMOOTH_RAMP:
             return 0
         gradient = desc[Key.Gradient]
         if _enum_of(gradient, Type.GradientForm) != Enum.CustomStops:
             return 0
-        stops = gradient.get(Key.Colors, [])
-        if len(stops) > _SMOOTH_MAX_STOPS:
-            return 0  # Before the locations are copied out.
-        X, _, _ = _collect_stops(stops, lambda stop: None)
+        table = _smooth_table_bytes(gradient.get(Key.Transparency, []))
+        if color_mode == ColorMode.RGB:
+            table += _smooth_table_bytes(gradient.get(Key.Colors, []))
+        return table
     except (AttributeError, KeyError, TypeError, ValueError):
         return 0  # Unreadable; drawing it is what reports that.
+
+
+def _smooth_table_bytes(stops: Sequence[Any]) -> int:
+    if not stops or len(stops) > _SMOOTH_MAX_STOPS:
+        return 0  # Before the locations are copied out.
+    X, _, _ = _collect_stops(stops, lambda stop: None)
     if not _splines(X):
         return 0
     chords = 2 * (len(X) - 1)
@@ -1054,7 +1060,8 @@ def _gradient_ramp(color_mode: ColorMode, desc: Descriptor) -> _Ramp:
 
     The bend is half the smoothness; Smooth ignores the smoothness. A descriptor that
     names no method was written before Photoshop did, when every gradient was Classic. A
-    method that is not modelled mixes sRGB values linearly. Only RGB is modelled.
+    method that is not modelled mixes sRGB values linearly. Only RGB is modelled, and in
+    Grayscale the opacity of the methods that mix it as a gray.
     """
     # A fill and a stroke name the method under the long key and an effect overlay
     # under `gs99`; Photoshop ignores `gs99` on a fill or stroke.
@@ -1063,7 +1070,9 @@ def _gradient_ramp(color_mode: ColorMode, desc: Descriptor) -> _Ramp:
     enum = _CLASSIC_METHOD if method is None else getattr(method, "enum", None)
     space = _RAMP_SPACES.get(enum) if enum is not None else None
     gradient = desc.get(Key.Gradient)
-    if color_mode != ColorMode.RGB or gradient is None:
+    if color_mode == ColorMode.GRAYSCALE and space == "srgb":
+        return _LINEAR_SRGB_RAMP
+    if color_mode not in (ColorMode.RGB, ColorMode.GRAYSCALE) or gradient is None:
         return _LINEAR_SRGB_RAMP
     if enum == _SMOOTH_METHOD:
         return _SMOOTH_RAMP
@@ -1112,22 +1121,47 @@ def _oklab_to_srgb(c: np.ndarray) -> np.ndarray:
     return _linear_to_srgb(lms @ np.linalg.inv(_OKLAB_LMS).T)
 
 
-_SPACE_CONVERSIONS: dict[str, tuple[Callable[..., Any], Callable[..., Any]]] = {
+_Conversions = dict[str, tuple[Callable[..., Any], Callable[..., Any]]]
+_SPACE_CONVERSIONS: _Conversions = {
     "srgb": (lambda c: c, lambda c: c),
     "linear": (_srgb_to_linear, _linear_to_srgb),
     "oklab": (_srgb_to_oklab, _oklab_to_srgb),
 }
 
 
+# Photoshop's default gray working space, Dot Gain 20%, as a power curve.
+_GRAY_WORKING_GAMMA = 1.7375
+
+
+def _linear_to_opacity(c: np.ndarray) -> np.ndarray:
+    return np.clip(c, 0.0, 1.0) ** (1.0 / _GRAY_WORKING_GAMMA)
+
+
+# Perceptual, Linear and Smooth mix opacity as if it were an sRGB gray, and apply the
+# mixed gray's value in the gray working space. The OKLab color of a gray is only its
+# lightness, the cube root of its luminance.
+_OPACITY_CONVERSIONS: _Conversions = {
+    "srgb": _SPACE_CONVERSIONS["srgb"],
+    "linear": (_srgb_to_linear, _linear_to_opacity),
+    "oklab": (
+        lambda c: np.cbrt(_srgb_to_linear(c)),
+        lambda lightness: _linear_to_opacity(lightness**3),
+    ),
+}
+
+
 def _smooth_interpolation(
-    X: list[float], Y: list[np.ndarray]
+    X: list[float],
+    Y: list[np.ndarray] | list[float],
+    conversions: _Conversions = _SPACE_CONVERSIONS,
 ) -> Callable[[np.ndarray], np.ndarray]:
-    """Interpolate RGB stops along the Smooth method's spline.
+    """Interpolate RGB or opacity stops along the Smooth method's spline.
 
     Position and OKLab color are both cubic Hermite curves of one parameter, so
     the spline is sampled and looked up by position. The table is built for the
     first pixel to color, so empty output, which no budget checks, costs nothing.
     """
+    into, out_of = conversions["oklab"]
 
     @functools.cache
     def sample() -> tuple[np.ndarray, np.ndarray]:
@@ -1135,7 +1169,7 @@ def _smooth_interpolation(
         stops = np.column_stack(
             [
                 np.asarray(X, dtype=np.float64)[order],
-                _srgb_to_oklab(np.asarray(Y, dtype=np.float64)[order]),
+                into(np.asarray(Y, dtype=np.float64)[order]),
             ]
         )
         knots = [stops[0]]
@@ -1159,7 +1193,8 @@ def _smooth_interpolation(
         after[flat_after] = 0.0
         inner = share * before + (1.0 - share) * after
         inner[flat_before | flat_after, 1:] = 0.0
-        ends = np.array([_SMOOTH_END_POSITION] + [_SMOOTH_END_COLOR] * 3)
+        channels = points.shape[1] - 1
+        ends = np.array([_SMOOTH_END_POSITION] + [_SMOOTH_END_COLOR] * channels)
         tangents = np.vstack([chords[0] * ends, inner, chords[-1] * ends])
 
         t = np.linspace(0.0, 1.0, _smooth_samples(len(chords)))[:, None, None]
@@ -1173,17 +1208,15 @@ def _smooth_interpolation(
         table[..., 0] = np.clip(table[..., 0], points[:-1, 0], points[1:, 0])
         table = table.transpose(1, 0, 2).reshape(-1, points.shape[1])
         positions = np.maximum.accumulate(table[:, 0])
-        colors = _oklab_to_srgb(table[:, 1:])
-        return positions, colors
+        return positions, out_of(table[:, 1:])
 
     def interpolate(z: np.ndarray) -> np.ndarray:
         z = np.asarray(z, dtype=np.float64)
         if not z.size:
-            return np.empty((*z.shape, 3))
-        positions, colors = sample()
-        return np.stack(
-            [np.interp(z, positions, colors[:, i]) for i in range(3)], axis=-1
-        )
+            return np.empty(z.shape + np.shape(Y[0]))
+        positions, values = sample()
+        channels = [np.interp(z, positions, channel) for channel in values.T]
+        return np.stack(channels, axis=-1) if np.shape(Y[0]) else channels[0]
 
     return interpolate
 
@@ -1247,6 +1280,7 @@ def _bent_interpolation(
     Y: list[np.ndarray] | list[float],
     midpoints: list[float],
     ramp: _Ramp,
+    conversions: _Conversions = _SPACE_CONVERSIONS,
 ) -> Callable[[np.ndarray], np.ndarray]:
     """Interpolate between stops in the ramp's space, bent toward a spline through them.
 
@@ -1254,7 +1288,7 @@ def _bent_interpolation(
     however far away they are.
     """
     space, bend = ramp
-    into, out_of = _SPACE_CONVERSIONS[space]
+    into, out_of = conversions[space]
     # Stable, so stops at one location keep their order across the edge.
     order = np.argsort(X, kind="stable")
     xs = np.asarray(X, dtype=np.float64)[order]
@@ -1301,10 +1335,11 @@ def _make_linear_gradient_color(
         grad.get(Key.Colors, []),
         lambda stop: np.array(_get_color(color_mode, stop), dtype=np.float32),
     )
-    if ramp == _SMOOTH_RAMP and _splines(Xc):
+    color_ramp = ramp if color_mode == ColorMode.RGB else _LINEAR_SRGB_RAMP
+    if color_ramp == _SMOOTH_RAMP and _splines(Xc):
         G = _smooth_interpolation(Xc, Yc)
     else:
-        linear = _LINEAR_SRGB_RAMP if ramp == _SMOOTH_RAMP else ramp
+        linear = _LINEAR_SRGB_RAMP if color_ramp == _SMOOTH_RAMP else color_ramp
         G = _bent_interpolation(Xc, Yc, midpoints, linear)
     if Key.Transparency not in grad:
         return G, None
@@ -1313,12 +1348,10 @@ def _make_linear_gradient_color(
         grad.get(Key.Transparency),
         lambda stop: float(stop.get(Key.Opacity)) / 100.0,
     )
-    # Classic eases opacity like the color. The curves of the other methods are not
-    # modelled, so their opacity mixes linearly.
-    space, _ = ramp
-    linear = ramp if space == "srgb" else _LINEAR_SRGB_RAMP
-    Ga = _bent_interpolation(Xt, Yt, midpoints, linear)
-    return G, Ga
+    if ramp == _SMOOTH_RAMP and _splines(Xt):
+        return G, _smooth_interpolation(Xt, Yt, _OPACITY_CONVERSIONS)
+    linear = _LINEAR_SRGB_RAMP if ramp == _SMOOTH_RAMP else ramp
+    return G, _bent_interpolation(Xt, Yt, midpoints, linear, _OPACITY_CONVERSIONS)
 
 
 def _noise_color_components(table: np.ndarray) -> np.ndarray:

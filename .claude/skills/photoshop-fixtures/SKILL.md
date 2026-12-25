@@ -50,7 +50,7 @@ One JSON file per fixture: a grid of `cases`, one layer each. See
   `stroke` (`position` `outside`, `inside` or `center`, `size`, `mode`, `opacity`;
   `fill` `color`, `gradient` or `pattern`). A gradient stroke takes two or more `gradient_colors`, `gradient_locations` (0-100, evenly spaced if left out),
   `gradient_style`, `gradient_method` (`classic`, `perceptual`, `linear` or `smooth`; left out, Photoshop
-  writes `classic`), `gradient_smoothness` (0-100), `angle`, `scale`, `reverse` and `align`; a pattern stroke takes a `pattern`
+  writes `classic`), `gradient_smoothness` (0-100), `gradient_opacities` (two or more percents, spread evenly), `angle`, `scale`, `reverse` and `align`; a pattern stroke takes a `pattern`
   preset name (see `PATTERNS`), `scale` and `align`. `pattern_overlay` takes `mode`,
   `opacity`, a `pattern` preset name, `scale` (1-400), `angle` (-180 to 180), `align`
   (Photoshop's link with layer, stored as `Algn`) and `phase` `[x, y]`. A group takes only a drop shadow; a twin leaves out one effect, so it takes one.

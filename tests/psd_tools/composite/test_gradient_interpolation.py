@@ -8,7 +8,7 @@ import pytest
 from psd_tools import PSDImage
 from psd_tools.composite import paint
 from psd_tools.composite.effects import stroke_bbox
-from psd_tools.constants import ColorMode
+from psd_tools.constants import ColorMode, Resource
 from psd_tools.psd.descriptor import Descriptor, Double, Enumerated, Integer, String
 from psd_tools.terminology import Enum, Key, Klass, Type
 
@@ -352,6 +352,69 @@ def test_classic_opacity_bends_like_the_color(bend: float) -> None:
     np.testing.assert_allclose(alpha(z), 1.0 - 0.8 * along, atol=1e-6)
 
 
+# What Photoshop applies at 32, 64, 128 and 192 of a 256 px ramp from 100% to 0%, by method
+# and smoothness: white over black, in RGB and Grayscale documents alike.
+OPACITY_RAMPS = [
+    (b"Perc", 4096, [219, 172, 77, 16]),
+    (b"Perc", 0, [202, 155, 77, 23]),
+    (b"Lnr ", 4096, [242, 224, 171, 102]),
+    (b"Lnr ", 0, [236, 216, 171, 115]),
+    (b"Smoo", 4096, [211, 162, 77, 20]),
+    (b"Smoo", 0, [211, 162, 77, 20]),
+]
+
+
+def _drawn_opacity(
+    color_mode: ColorMode, method: bytes, smoothness: float, opacities: list[float]
+) -> np.ndarray:
+    desc = _desc(method, smoothness)
+    desc[Key.Type] = Enumerated(enum=Enum.Linear)
+    desc[Key.Gradient][Type.GradientForm] = Enumerated(enum=Enum.CustomStops)
+    desc[Key.Gradient][Key.Colors] = [_color_stop(0, WHITE), _color_stop(4096, WHITE)]
+    desc[Key.Gradient][Key.Transparency] = [
+        _opacity_stop(round(4096 * i / (len(opacities) - 1)), opacity)
+        for i, opacity in enumerate(opacities)
+    ]
+    _, shape = paint.draw_gradient_fill((0, 0, 256, 1), color_mode, desc)
+    assert shape is not None
+    return 255 * shape[0, :, 0]
+
+
+@pytest.mark.parametrize("color_mode", [ColorMode.RGB, ColorMode.GRAYSCALE])
+@pytest.mark.parametrize(("method", "smoothness", "expected"), OPACITY_RAMPS)
+def test_an_opacity_ramp_follows_its_method_as_in_photoshop(
+    color_mode: ColorMode, method: bytes, smoothness: float, expected: list[int]
+) -> None:
+    drawn = _drawn_opacity(color_mode, method, smoothness, [100.0, 0.0])
+    assert np.abs(drawn[[32, 64, 128, 192]] - expected).max() <= MAX_ERROR
+
+
+@pytest.mark.parametrize(
+    ("method", "expected"), [(b"Gcls", 128), (b"Perc", 105), (b"Lnr ", 105)]
+)
+def test_a_flat_partial_opacity_matches_photoshop(method: bytes, expected: int) -> None:
+    drawn = _drawn_opacity(ColorMode.RGB, method, 4096, [50.0, 50.0])
+    assert np.abs(drawn - expected).max() <= MAX_ERROR
+
+
+@pytest.mark.parametrize("method", [b"Gcls", b"Perc", b"Lnr ", b"Smoo"])
+def test_an_opaque_gradient_stays_opaque(method: bytes) -> None:
+    assert (_drawn_opacity(ColorMode.RGB, method, 4096, [100.0, 100.0]) == 255).all()
+
+
+def test_the_gray_working_space_is_dot_gain_20() -> None:
+    psd = PSDImage.open(full_name("adjustments/brightnesscontrast_grayscale.psd"))
+    profile = psd.image_resources.get_data(Resource.ICC_PROFILE)
+    assert b"Dot Gain 20%" in profile
+    tags = [profile[i : i + 12] for i in range(132, 132 + 12 * profile[131], 12)]
+    offset = next(int.from_bytes(tag[4:8], "big") for tag in tags if tag[:4] == b"kTRC")
+    count = int.from_bytes(profile[offset + 8 : offset + 12], "big")
+    luminance = np.frombuffer(profile, ">u2", count, offset + 12) / 65535
+    drawn = 255 * paint._linear_to_opacity(luminance)
+    # The curve starts with a straight line, which a power cannot follow.
+    assert np.abs(drawn - np.linspace(0, 255, count))[4:].max() <= MAX_ERROR
+
+
 @pytest.mark.parametrize(
     ("filename", "region"),
     [
@@ -664,11 +727,35 @@ def test_empty_output_builds_no_smooth_table(monkeypatch: pytest.MonkeyPatch) ->
     def refuse(c: np.ndarray) -> np.ndarray:
         raise AssertionError("the table was built")
 
+    monkeypatch.setitem(paint._SPACE_CONVERSIONS, "oklab", (lambda c: c, refuse))
     color = paint._smooth_interpolation([0.0, 1.0], [np.zeros(3), np.ones(3)])
-    monkeypatch.setattr(paint, "_oklab_to_srgb", refuse)
     assert color(np.zeros((0, 0))).shape == (0, 0, 3)
     with pytest.raises(AssertionError, match="the table was built"):
         color(np.zeros(1))
+
+
+def test_empty_output_builds_no_smooth_opacity_table() -> None:
+    conversions = paint._OPACITY_CONVERSIONS
+    opacity = paint._smooth_interpolation([0.0, 1.0], [1.0, 0.0], conversions)
+    assert opacity(np.zeros((0, 4))).shape == (0, 4)
+
+
+@pytest.mark.parametrize("stops", [2, 3, 1024])
+def test_a_smooth_opacity_table_is_budgeted_for_its_peak(stops: int) -> None:
+    desc = _smooth_desc()
+    colors = paint.gradient_table_bytes(ColorMode.RGB, desc)
+    X = np.linspace(0.0, 1.0, stops).tolist()
+    Y = [float(i % 2) for i in range(stops)]
+    desc[b"Grad"][Key.Transparency] = [
+        _opacity_stop(round(4096 * x), 100 * y) for x, y in zip(X, Y, strict=True)
+    ]
+    tracemalloc.start()
+    paint._smooth_interpolation(X, Y, paint._OPACITY_CONVERSIONS)(np.zeros(1))
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    opacity = paint.gradient_table_bytes(ColorMode.GRAYSCALE, desc)
+    assert peak <= opacity
+    assert paint.gradient_table_bytes(ColorMode.RGB, desc) == colors + opacity
 
 
 def _smooth_desc(stops: int = 2) -> Descriptor:

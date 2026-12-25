@@ -19,9 +19,9 @@ function gradientStop(rgb, location) {
     return stop;
 }
 
-function gradientOpacityStop(location) {
+function gradientOpacityStop(opacity, location) {
     var stop = new ActionDescriptor();
-    stop.putUnitDouble(charId("Opct"), charId("#Prc"), 100);
+    stop.putUnitDouble(charId("Opct"), charId("#Prc"), opacity);
     stop.putInteger(charId("Lctn"), location);
     stop.putInteger(charId("Mdpn"), 50);
     return stop;
@@ -34,8 +34,11 @@ function buildGradient(p) {
         colors.putObject(charId("Clrt"), gradientStop(p.gradient_colors[i], location));
     }
     var alpha = new ActionList();
-    alpha.putObject(charId("TrnS"), gradientOpacityStop(0));
-    alpha.putObject(charId("TrnS"), gradientOpacityStop(GRADIENT_END));
+    var last = p.gradient_opacities.length - 1;
+    for (var j = 0; j <= last; j++) {
+        var place = Math.round(j / last * GRADIENT_END);
+        alpha.putObject(charId("TrnS"), gradientOpacityStop(p.gradient_opacities[j], place));
+    }
     var gradient = new ActionDescriptor();
     gradient.putString(charId("Nm  "), "Custom");
     gradient.putEnumerated(charId("GrdF"), charId("GrdF"), charId("CstS"));

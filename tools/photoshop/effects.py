@@ -54,6 +54,7 @@ STROKE_DEFAULTS: dict[str, Any] = {
     "fill": "color",
     "gradient_colors": [[0, 0, 0], [255, 255, 255]],
     "gradient_locations": None,
+    "gradient_opacities": [100, 100],
     "gradient_style": "linear",
     "gradient_method": None,
     "gradient_smoothness": 100,
@@ -68,6 +69,7 @@ GRADIENT_OVERLAY_DEFAULTS: dict[str, Any] = {
     "opacity": 100,
     "gradient_colors": [[0, 0, 0], [255, 255, 255]],
     "gradient_locations": None,
+    "gradient_opacities": [100, 100],
     "gradient_style": "linear",
     "gradient_method": None,
     "gradient_smoothness": 100,
@@ -229,6 +231,11 @@ def _gradient_fields(settings: dict[str, Any], where: str, label: str) -> None:
     if locations != sorted(locations) or locations[0] < 0 or locations[-1] > 100:
         raise SpecError(f"{where}: {label} gradient_locations must rise within 0-100")
     settings["gradient_locations"] = locations
+    opacities = settings["gradient_opacities"]
+    if not isinstance(opacities, list) or len(opacities) < 2:
+        raise SpecError(f"{where}: {label} gradient_opacities must be two or more")
+    for value in opacities:
+        percent(value, f"{where} {label} gradient_opacities")
     number(settings["angle"], f"{where} {label} angle")
     if not -180 <= settings["angle"] <= 180:
         raise SpecError(f"{where}: {label} angle must be within -180 to 180")

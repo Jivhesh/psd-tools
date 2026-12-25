@@ -407,6 +407,8 @@ OVERLAY_FIXTURE = ROOT / "tests/psd_files/effects/gradient-overlay-methods.psd"
         ("perceptual-smoothness-50", "gradient_smoothness", 100, "gradient smoothness"),
         ("classic", "angle", 45, "angle"),
         ("classic", "opacity", 50, "opacity"),
+        ("classic", "gradient_opacities", [100, 0], "opacity stops"),
+        ("classic", "gradient_opacities", [100] * 3, "opacity stop locations"),
         ("classic", "offset", [11, 13], "offset"),
     ],
 )

@@ -407,7 +407,11 @@ def _gradient(
         [_rounded(x) for x in _color(stop)] for stop in _stops_of(gradient, b"Clrs")
     ]
     _expect(problems, prefix, "gradient colors", colors, settings["gradient_colors"])
-    # The authoring script pins even midpoints and an opaque ramp.
+    opacities = [_rounded(x) for x in _stops(gradient, b"Trns", b"Opct")]
+    want_opacities = settings["gradient_opacities"]
+    _expect(problems, prefix, "opacity stops", opacities, want_opacities)
+    last = len(want_opacities) - 1
+    # The authoring script pins even midpoints and spreads the opacity stops evenly.
     for field, key, stop_key, want in (
         (
             "colour stop locations",
@@ -416,9 +420,13 @@ def _gradient(
             [int(x / 100 * GRADIENT_END + 0.5) for x in settings["gradient_locations"]],
         ),
         ("colour stop midpoints", b"Clrs", b"Mdpn", [50] * len(colors)),
-        ("opacity stop locations", b"Trns", b"Lctn", [0, GRADIENT_END]),
-        ("opacity stop midpoints", b"Trns", b"Mdpn", [50, 50]),
-        ("opacity stops", b"Trns", b"Opct", [100, 100]),
+        (
+            "opacity stop locations",
+            b"Trns",
+            b"Lctn",
+            [int(i / last * GRADIENT_END + 0.5) for i in range(last + 1)],
+        ),
+        ("opacity stop midpoints", b"Trns", b"Mdpn", [50] * (last + 1)),
     ):
         _expect(problems, prefix, field, _stops(gradient, key, stop_key), want)
 
