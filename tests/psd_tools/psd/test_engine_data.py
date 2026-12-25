@@ -1,4 +1,5 @@
 import os
+import tracemalloc
 
 import pytest
 
@@ -170,6 +171,40 @@ def test_string(fixture: bytes) -> None:
     check_read_write(String, fixture)
 
 
+@pytest.mark.parametrize("value", ["abc\\", "\u015c", "\u4e5c", "\\)", "("])
+def test_string_escape_in_engine_data(value: str) -> None:
+    data = EngineData()
+    data["Text"] = String(value)
+    assert EngineData.frombytes(data.tobytes())["Text"] == String(value)
+
+
+def test_string_ending_in_escape_does_not_merge_with_the_next() -> None:
+    data = EngineData()
+    data["A"] = String("x\\")
+    data["B"] = String("y")
+    assert EngineData.frombytes(data.tobytes()) == data
+
+
 def test_engine_data_property_without_a_value_raises_value_error() -> None:
     with pytest.raises(ValueError):
         EngineData2.frombytes(b"<< /A")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"<< /Text (\xfe\xff" + b"\x00a" * 500_000 + b") >>",
+        b"<< /Text (\xfe\xff" + b"\x00\\\\" * 500_000 + b") >>",
+        b"<< >>" + b"\x00" * 1_000_000,
+    ],
+    ids=["string", "escaped_string", "dict_end_padding"],
+)
+def test_engine_data_parse_memory_is_proportional(data: bytes) -> None:
+    tracemalloc.start()
+    try:
+        EngineData.frombytes(data)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    # Linear in the input, with room for copies of the token.
+    assert peak < 8 * len(data)
